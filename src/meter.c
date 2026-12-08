@@ -943,12 +943,27 @@ static HBITMAP menuIcon(void)
     return bm;
 }
 
+// Dark or light menu to match the taskbar, via uxtheme's undocumented SetPreferredAppMode (#135) and
+// FlushMenuThemes (#136), as many apps do. If Windows ever drops them, the menu just stays light.
+static void menuTheme(void)
+{
+    HMODULE ux = GetModuleHandleW(L"uxtheme.dll");
+    if (!ux) ux = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    int(WINAPI *setMode)(int) = (int(WINAPI *)(int))(void *)GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    void(WINAPI *flush)(void) = (void(WINAPI *)(void))(void *)GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (setMode && flush) {
+        setMode(isLightTheme() ? 3 : 2); // ForceLight : ForceDark
+        flush();
+    }
+}
+
 static void showMenu(void)
 {
     POINT p;
     GetCursorPos(&p);
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, ID_HEAD, L"TaskbarMeter\t" VER_STR); // opens the GitHub page
+    AppendMenuW(m, MF_STRING, ID_HEAD, L"TaskbarMeter\tv" VER_STR); // opens the GitHub page
     MENUITEMINFOW hi = { sizeof hi, MIIM_BITMAP };
     hi.hbmpItem = menuIcon();
     SetMenuItemInfoW(m, ID_HEAD, FALSE, &hi);
@@ -975,6 +990,7 @@ static void showMenu(void)
     }
     AppendMenuW(m, MF_STRING | (isAuto() ? MF_CHECKED : 0), ID_AUTO, STR[T_AUTO]);
     AppendMenuW(m, MF_STRING, ID_EXIT, STR[T_EXIT]);
+    menuTheme();
     SetForegroundWindow(g_main);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_main, NULL);
     PostMessageW(g_main, WM_NULL, 0, 0);

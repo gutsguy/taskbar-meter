@@ -473,7 +473,7 @@ static void render(void)
     if (!g_font || g_fontDpi != dpi) {
         if (g_font) DeleteObject(g_font);
         g_font = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
         g_fontDpi = dpi;
     }
 
@@ -581,24 +581,30 @@ static void render(void)
     }
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-    // Draw grayscale-antialiased text, then turn its coverage into per-pixel alpha. GDI shapes text for the
-    // colors it is drawn in, so draw it as it will look: white on black for a dark taskbar, black on white for
-    // a light one (white-on-black coverage used for dark text looks bold and smudged at 100% scale).
-    // Warning values are drawn in a color that leaves the green channel alone, which marks them.
+    // Draw ClearType text, then turn its coverage into per-pixel alpha. A layered window has one alpha per
+    // pixel, so the three subpixel coverages are averaged: that keeps ClearType's even stems and spacing
+    // without color fringes. (GDI's grayscale antialiasing is thin and ragged for Segoe UI at 100% scale.)
+    // GDI shapes text for the colors it is drawn in, so draw it as it will look: white on black for a dark
+    // taskbar, black on white for a light one. Warning values are recolored afterwards by their rectangles.
     BOOL light = isLightTheme();
-    COLORREF ink = light ? RGB(0, 0, 0) : RGB(255, 255, 255), mark = light ? RGB(0, 255, 255) : RGB(255, 0, 0);
+    COLORREF ink = light ? RGB(0, 0, 0) : RGB(255, 255, 255);
     if (light) memset(px, 0xff, (size_t)w * h * 4);
     SetBkMode(mem, TRANSPARENT);
+    SetTextColor(mem, ink);
+    RECT hotRc[4];
+    int nHot = 0;
     int lh = S(16), top = (h - 2 * lh) / 2, cx = 0;
     for (int i = 0; i < nc; i++) {
         Col *c = &cols[i];
         for (int r = 0; r < c->n; r++) {
             int y = c->n == 2 ? top + r * lh : (h - lh) / 2;
             RECT rc = { cx, y, cx + c->w, y + lh };
-            SetTextColor(mem, ink);
             DrawTextW(mem, c->rows[r].label, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SetTextColor(mem, c->rows[r].hot ? mark : ink);
             DrawTextW(mem, c->rows[r].value, -1, &rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            if (c->rows[r].hot && nHot < 4) {
+                RECT hr = { rc.right - textW(mem, c->rows[r].value) - S(2), rc.top, rc.right, rc.bottom };
+                hotRc[nHot++] = hr;
+            }
         }
         cx += c->w + gapCol;
     }
@@ -608,11 +614,13 @@ static void render(void)
     COLORREF hot = light ? RGB(200, 70, 0) : RGB(255, 150, 60);
     for (int i = 0; i < w * h; i++) {
         DWORD p = px[i];
-        BYTE r = (BYTE)(p >> 16), g = (BYTE)(p >> 8);
-        if (light) r = 255 - r, g = 255 - g;
-        if (!r) { px[i] = 0x01000000; continue; } // alpha 1: invisible, but still receives clicks
-        COLORREF c = (g < r / 2) ? hot : fg;
-        DWORD a = r;
+        DWORD a = (((p >> 16) & 0xff) + ((p >> 8) & 0xff) + (p & 0xff) + 1) / 3;
+        if (light) a = 255 - a;
+        if (!a) { px[i] = 0x01000000; continue; } // alpha 1: invisible, but still receives clicks
+        COLORREF c = fg;
+        POINT pt = { i % w, i / w };
+        for (int k = 0; k < nHot; k++)
+            if (PtInRect(&hotRc[k], pt)) c = hot;
         px[i] = (a << 24) | ((GetRValue(c) * a / 255) << 16) | ((GetGValue(c) * a / 255) << 8) | (GetBValue(c) * a / 255);
     }
 

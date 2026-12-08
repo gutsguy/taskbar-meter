@@ -581,8 +581,13 @@ static void render(void)
     }
     HGDIOBJ oldBmp = SelectObject(mem, bmp);
 
-    // Draw grayscale-antialiased text on black: normal text in white, warning values in pure red.
-    // The coverage then becomes per-pixel alpha, and the red channel marks which color to apply.
+    // Draw grayscale-antialiased text, then turn its coverage into per-pixel alpha. GDI shapes text for the
+    // colors it is drawn in, so draw it as it will look: white on black for a dark taskbar, black on white for
+    // a light one (white-on-black coverage used for dark text looks bold and smudged at 100% scale).
+    // Warning values are drawn in a color that leaves the green channel alone, which marks them.
+    BOOL light = isLightTheme();
+    COLORREF ink = light ? RGB(0, 0, 0) : RGB(255, 255, 255), mark = light ? RGB(0, 255, 255) : RGB(255, 0, 0);
+    if (light) memset(px, 0xff, (size_t)w * h * 4);
     SetBkMode(mem, TRANSPARENT);
     int lh = S(16), top = (h - 2 * lh) / 2, cx = 0;
     for (int i = 0; i < nc; i++) {
@@ -590,21 +595,21 @@ static void render(void)
         for (int r = 0; r < c->n; r++) {
             int y = c->n == 2 ? top + r * lh : (h - lh) / 2;
             RECT rc = { cx, y, cx + c->w, y + lh };
-            SetTextColor(mem, RGB(255, 255, 255));
+            SetTextColor(mem, ink);
             DrawTextW(mem, c->rows[r].label, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            SetTextColor(mem, c->rows[r].hot ? RGB(255, 0, 0) : RGB(255, 255, 255));
+            SetTextColor(mem, c->rows[r].hot ? mark : ink);
             DrawTextW(mem, c->rows[r].value, -1, &rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
         cx += c->w + gapCol;
     }
     GdiFlush();
 
-    BOOL light = isLightTheme();
     COLORREF fg = light ? RGB(25, 25, 25) : RGB(245, 245, 245);
     COLORREF hot = light ? RGB(200, 70, 0) : RGB(255, 150, 60);
     for (int i = 0; i < w * h; i++) {
         DWORD p = px[i];
         BYTE r = (BYTE)(p >> 16), g = (BYTE)(p >> 8);
+        if (light) r = 255 - r, g = 255 - g;
         if (!r) { px[i] = 0x01000000; continue; } // alpha 1: invisible, but still receives clicks
         COLORREF c = (g < r / 2) ? hot : fg;
         DWORD a = r;

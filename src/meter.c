@@ -21,19 +21,20 @@
 #include <string.h>
 #include <wchar.h>
 #include <uiautomation.h>
+#include "version.h"
 
 enum { S_CPU = 1, S_RAM = 2, S_GPU = 4, S_DISK = 8, S_NET = 16, S_ALL = 31, S_DEFAULT = S_CPU | S_RAM };
 
 // ---------- strings (Korean UI language -> Korean, otherwise English) ----------
 enum { T_CPU, T_RAM, T_GPU, T_DISK, T_NET, T_LEFT, T_AUTO, T_EXIT,
-       T_TIP_RAM, T_TIP_NET, T_TIP_UP, T_DHM, T_HM, T_MON, T_COUNT };
+       T_TIP_RAM, T_TIP_NET, T_TIP_UP, T_DHM, T_HM, T_MON, T_SHOWON, T_COUNT };
 static const wchar_t *const STR_EN[T_COUNT] = {
     L"CPU", L"RAM", L"GPU", L"Disk", L"Network", L"Show on left", L"Start with Windows", L"Exit",
-    L"RAM %s / %s GB", L"Total \x2193 %s  \x2191 %s", L"Uptime %s", L"%dd %dh %dm", L"%dh %dm", L"Monitor",
+    L"RAM %s / %s GB", L"Total \x2193 %s  \x2191 %s", L"Uptime %s", L"%dd %dh %dm", L"%dh %dm", L"Monitor", L"Show on",
 };
 static const wchar_t *const STR_KO[T_COUNT] = {
     L"CPU", L"RAM", L"GPU", L"디스크", L"네트워크", L"왼쪽에 표시", L"Windows 시작 시 실행", L"종료",
-    L"RAM %s / %s GB", L"누적 \x2193 %s  \x2191 %s", L"가동 시간 %s", L"%dd %dh %dm", L"%dh %dm", L"모니터",
+    L"RAM %s / %s GB", L"누적 \x2193 %s  \x2191 %s", L"가동 시간 %s", L"%dd %dh %dm", L"%dh %dm", L"모니터", L"표시할 모니터",
 };
 static const wchar_t *const *STR = STR_EN;
 
@@ -945,10 +946,12 @@ static void showMenu(void)
             wsprintfW(num, L"%s %d", STR[T_MON], i + 1);
             AppendMenuW(sub, MF_STRING | (trays[i] == g_tray ? MF_CHECKED : 0), ID_MON0 + i, num);
         }
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, STR[T_MON]);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, STR[T_SHOWON]);
     }
     AppendMenuW(m, MF_STRING | (isAuto() ? MF_CHECKED : 0), ID_AUTO, STR[T_AUTO]);
     AppendMenuW(m, MF_STRING, ID_EXIT, STR[T_EXIT]);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"TaskbarMeter " VER_STR);
     SetForegroundWindow(g_main);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_main, NULL);
     PostMessageW(g_main, WM_NULL, 0, 0);
@@ -1030,8 +1033,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
     (void)prev; (void)show;
     if (!strncmp(cmd, "/measure ", 9)) return measureMain(cmd + 9);
-    CreateMutexW(NULL, TRUE, L"TaskbarMeter_SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    HANDLE one = CreateMutexW(NULL, TRUE, L"TaskbarMeter_SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        // Another copy (maybe an older version) is running: close it and take its place.
+        HWND old = FindWindowW(L"TaskbarMeterMain", NULL);
+        if (old) PostMessageW(old, WM_CLOSE, 0, 0);
+        DWORD w = WaitForSingleObject(one, 5000);
+        if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return 0;
+    }
     g_inst = inst;
     if (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_KOREAN) STR = STR_KO;
 

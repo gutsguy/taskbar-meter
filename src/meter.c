@@ -17,6 +17,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <uiautomation.h>
@@ -25,14 +26,14 @@ enum { S_CPU = 1, S_RAM = 2, S_GPU = 4, S_DISK = 8, S_NET = 16, S_ALL = 31, S_DE
 
 // ---------- strings (Korean UI language -> Korean, otherwise English) ----------
 enum { T_CPU, T_RAM, T_GPU, T_DISK, T_NET, T_LEFT, T_AUTO, T_EXIT,
-       T_TIP_RAM, T_TIP_NET, T_TIP_UP, T_DHM, T_HM, T_COUNT };
+       T_TIP_RAM, T_TIP_NET, T_TIP_UP, T_DHM, T_HM, T_MON, T_COUNT };
 static const wchar_t *const STR_EN[T_COUNT] = {
     L"CPU", L"RAM", L"GPU", L"Disk", L"Network", L"Show on left", L"Start with Windows", L"Exit",
-    L"RAM %s / %s GB", L"Total \x2193 %s  \x2191 %s", L"Uptime %s", L"%dd %dh %dm", L"%dh %dm",
+    L"RAM %s / %s GB", L"Total \x2193 %s  \x2191 %s", L"Uptime %s", L"%dd %dh %dm", L"%dh %dm", L"Monitor",
 };
 static const wchar_t *const STR_KO[T_COUNT] = {
     L"CPU", L"RAM", L"GPU", L"디스크", L"네트워크", L"왼쪽에 표시", L"Windows 시작 시 실행", L"종료",
-    L"RAM %s / %s GB", L"누적 \x2193 %s  \x2191 %s", L"가동 시간 %s", L"%dd %dh %dm", L"%dh %dm",
+    L"RAM %s / %s GB", L"누적 \x2193 %s  \x2191 %s", L"가동 시간 %s", L"%dd %dh %dm", L"%dh %dm", L"모니터",
 };
 static const wchar_t *const *STR = STR_EN;
 
@@ -43,6 +44,8 @@ static const DWORD ITEM_BITS[] = { S_CPU, S_RAM, S_GPU, S_DISK, S_NET }; // menu
 #define ID_EXIT 2
 #define ID_LEFT 3
 #define ID_ITEM0 10
+#define ID_MON0 20
+#define MAX_TRAYS 8
 #define WM_SHOWMENU (WM_APP + 1)
 
 static const wchar_t RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -55,6 +58,7 @@ static HFONT g_font;
 static UINT g_fontDpi;
 static DWORD g_show = S_DEFAULT;
 static BOOL g_left = FALSE; // left end of the taskbar instead of next to the clock (centered taskbar only)
+static wchar_t g_mon[CCHDEVICENAME]; // monitor to show on (device name), empty = primary
 
 static int g_cpu, g_ram, g_gpu, g_disk;
 static double g_up, g_down;
@@ -211,6 +215,8 @@ static void loadSettings(void)
     sz = sizeof v;
     if (RegGetValueW(HKEY_CURRENT_USER, CFG_KEY, L"Left", RRF_RT_REG_DWORD, NULL, &v, &sz) == ERROR_SUCCESS)
         g_left = v != 0;
+    sz = sizeof g_mon;
+    RegGetValueW(HKEY_CURRENT_USER, CFG_KEY, L"Monitor", RRF_RT_REG_SZ, NULL, g_mon, &sz);
 }
 
 static void setLeft(BOOL on)
@@ -247,66 +253,82 @@ static BOOL isLightTheme(void)
 
 // ---------- left-end placement ----------
 // Things Windows draws left of the Start button (the Widgets/weather button, ...) have no window of
-// their own, so ask UI Automation where they end. Runs on a worker thread: our window lives inside the
-// taskbar, so querying the taskbar from our UI thread could deadlock. Only active in left mode.
+// their own, so ask UI Automation where they end. On another monitor's taskbar it also finds the clock
+// (that taskbar has no TrayNotifyWnd). Only used in those two cases.
+// UI Automation keeps about 1.3 MB once loaded, so each measurement runs in a throwaway copy of this exe
+// ("/measure"), started from a worker thread: our window lives inside the taskbar, so waiting for the
+// measurement on our UI thread could deadlock.
 static const GUID CLSID_UIA = { 0xff48dba4, 0x60ef, 0x4201, { 0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e } };
 static const GUID IID_UIA = { 0x30cbe57d, 0xd9d0, 0x452a, { 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee } };
 #define WM_LEFTEND (WM_APP + 2)
 static volatile LONG g_leftEnd = -1; // right edge of whatever sits left of Start (taskbar-relative), -1 = unknown
 static volatile LONG g_wantLeftEnd;  // 1 while left placement is in use
+static volatile LONG g_clockX = -1;  // left edge of the clock (taskbar-relative), -1 = unknown
+static int g_watchX = -1;            // screen x of the measured edge we are placed against, -1 = none
 static HANDLE g_uiaThread, g_uiaWake;
 
-static LONG findLeftEnd(IUIAutomation *uia, IUIAutomationCondition *all, IUIAutomationCacheRequest *cache, HWND tray, HWND self)
+static LONG findLeftEnd(IUIAutomation *uia, IUIAutomationCondition *all, IUIAutomationCacheRequest *cache, HWND tray, HWND self,
+                        LONG *clock)
 {
     RECT tr, sr;
+    if (!GetWindowRect(tray, &tr)) return 0;
     HWND start = FindWindowExW(tray, NULL, L"Start", NULL);
-    if (!GetWindowRect(tray, &tr) || !start || !GetWindowRect(start, &sr)) return 0;
-    LONG best = 0;
-    IUIAutomationElement *root = NULL;
-    IUIAutomationElementArray *arr = NULL;
-    // One round trip: fetch every element of the taskbar with the three properties we need.
-    if (SUCCEEDED(IUIAutomation_ElementFromHandle(uia, tray, &root)) && root &&
-        SUCCEEDED(IUIAutomationElement_FindAllBuildCache(root, TreeScope_Descendants, all, cache, &arr)) && arr) {
+    if (!start || !GetWindowRect(start, &sr)) sr.left = tr.left;
+    LONG best = 0, w = tr.right - tr.left;
+    *clock = w;
+    // Every visible child window of the taskbar except ours: walking ours would load UI Automation into the
+    // main process. One round trip per window fetches all its elements with the two properties we need.
+    for (HWND c = GetWindow(tray, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (c == self || !IsWindowVisible(c)) continue;
+        IUIAutomationElement *root = NULL;
+        IUIAutomationElementArray *arr = NULL;
         int n = 0;
-        IUIAutomationElementArray_get_Length(arr, &n);
+        if (SUCCEEDED(IUIAutomation_ElementFromHandle(uia, c, &root)) && root &&
+            SUCCEEDED(IUIAutomationElement_FindAllBuildCache(root, TreeScope_Subtree, all, cache, &arr)) && arr)
+            IUIAutomationElementArray_get_Length(arr, &n);
         for (int i = 0; i < n; i++) {
             IUIAutomationElement *e;
             if (FAILED(IUIAutomationElementArray_GetElement(arr, i, &e)) || !e) continue;
             RECT r;
-            UIA_HWND hw = NULL;
             BSTR cls = NULL;
-            IUIAutomationElement_get_CachedNativeWindowHandle(e, &hw);
             IUIAutomationElement_get_CachedClassName(e, &cls);
-            BOOL skip = (HWND)hw == self || (cls && lstrcmpW(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0);
+            BOOL ok = !(cls && lstrcmpW(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0) &&
+                      SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(e, &r)) && r.right > r.left;
             if (cls) SysFreeString(cls);
-            if (!skip && SUCCEEDED(IUIAutomationElement_get_CachedBoundingRectangle(e, &r)) && r.right > r.left &&
-                r.left >= tr.left && r.right <= sr.left && r.right - tr.left > best)
-                best = r.right - tr.left;
             IUIAutomationElement_Release(e);
+            if (!ok) continue;
+            if (r.left >= tr.left && r.right <= sr.left && r.right - tr.left > best) best = r.right - tr.left;
+            // Clock, show-desktop button, ...: small elements ending near the right edge.
+            if (r.right > tr.right - (tr.bottom - tr.top) && r.right - r.left < w / 2 && r.left - tr.left < *clock)
+                *clock = r.left - tr.left;
         }
+        if (arr) IUIAutomationElementArray_Release(arr);
+        if (root) IUIAutomationElement_Release(root);
     }
-    if (arr) IUIAutomationElementArray_Release(arr);
-    if (root) IUIAutomationElement_Release(root);
     return best;
+}
+
+// Runs in the "/measure <tray> <self>" process. Exit code: left end | clock << 16, or bit 31 set on failure.
+static int measureMain(const char *args)
+{
+    char *end;
+    HWND tray = (HWND)(ULONG_PTR)strtoul(args, &end, 10), self = (HWND)(ULONG_PTR)strtoul(end, NULL, 10);
+    IUIAutomation *uia = NULL;
+    IUIAutomationCondition *all = NULL;
+    IUIAutomationCacheRequest *cache = NULL;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(CoCreateInstance(&CLSID_UIA, NULL, CLSCTX_INPROC_SERVER, &IID_UIA, (void **)&uia)) || !uia ||
+        FAILED(IUIAutomation_CreateTrueCondition(uia, &all)) || FAILED(IUIAutomation_CreateCacheRequest(uia, &cache)))
+        return (int)0x80000000;
+    IUIAutomationCacheRequest_AddProperty(cache, UIA_BoundingRectanglePropertyId);
+    IUIAutomationCacheRequest_AddProperty(cache, UIA_ClassNamePropertyId);
+    LONG clock = 0, left = findLeftEnd(uia, all, cache, tray, self, &clock);
+    return (int)(left & 0x7fff) | (int)((clock & 0x7fff) << 16);
 }
 
 static DWORD WINAPI uiaThreadProc(void *arg)
 {
     (void)arg;
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    IUIAutomation *uia = NULL;
-    IUIAutomationCondition *all = NULL;
-    IUIAutomationCacheRequest *cache = NULL;
-    if (SUCCEEDED(CoCreateInstance(&CLSID_UIA, NULL, CLSCTX_INPROC_SERVER, &IID_UIA, (void **)&uia)) && uia &&
-        SUCCEEDED(IUIAutomation_CreateTrueCondition(uia, &all)) &&
-        SUCCEEDED(IUIAutomation_CreateCacheRequest(uia, &cache))) {
-        IUIAutomationCacheRequest_AddProperty(cache, UIA_BoundingRectanglePropertyId);
-        IUIAutomationCacheRequest_AddProperty(cache, UIA_NativeWindowHandlePropertyId);
-        IUIAutomationCacheRequest_AddProperty(cache, UIA_ClassNamePropertyId);
-    } else {
-        uia = NULL;
-    }
-
     // Taskbar settings (Widgets on/off, alignment, ...) live here; react to changes right away.
     HANDLE wait[2] = { g_uiaWake, CreateEventW(NULL, FALSE, FALSE, NULL) };
     HKEY key = NULL;
@@ -316,11 +338,11 @@ static DWORD WINAPI uiaThreadProc(void *arg)
         RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, wait[1], TRUE) == ERROR_SUCCESS)
         nwait = 2;
 
-    // After a change, re-measure a few times while the taskbar animates; otherwise every 5 s.
+    // After a change, re-measure a few times while the taskbar animates; otherwise when tick() asks.
     static const DWORD FOLLOW[] = { 300, 500, 700, 1500, 2000 };
     int follow = -1;
     for (;;) {
-        DWORD r = WaitForMultipleObjects(nwait, wait, FALSE, follow >= 0 ? FOLLOW[follow] : 5000);
+        DWORD r = WaitForMultipleObjects(nwait, wait, FALSE, follow >= 0 ? FOLLOW[follow] : INFINITE);
         if (r == WAIT_OBJECT_0 + 1) {
             RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_LAST_SET, wait[1], TRUE);
             follow = 0;
@@ -328,10 +350,28 @@ static DWORD WINAPI uiaThreadProc(void *arg)
             follow = -1;
         }
         if (!g_wantLeftEnd) continue;
-        HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
-        if (!tray) continue;
-        LONG v = uia ? findLeftEnd(uia, all, cache, tray, g_child) : 0;
-        if (InterlockedExchange(&g_leftEnd, v) != v) PostMessageW(g_main, WM_LEFTEND, 0, 0);
+        HWND tray = g_tray;
+        if (!IsWindow(tray)) continue;
+        wchar_t exe[MAX_PATH], line[MAX_PATH + 40];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        wsprintfW(line, L"\"%s\" /measure %u %u", exe, (UINT)(ULONG_PTR)tray, (UINT)(ULONG_PTR)g_child);
+        STARTUPINFOW si = { sizeof si };
+        si.dwFlags = STARTF_FORCEOFFFEEDBACK; // no busy cursor
+        PROCESS_INFORMATION pi;
+        DWORD code = 0x80000000;
+        if (CreateProcessW(exe, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+            else TerminateProcess(pi.hProcess, 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        LONG v = 0, clock = -1;
+        if (!(code & 0x80000000)) {
+            v = code & 0x7fff;
+            clock = code >> 16;
+        }
+        BOOL moved = InterlockedExchange(&g_clockX, clock) != clock;
+        if (InterlockedExchange(&g_leftEnd, v) != v || moved) PostMessageW(g_main, WM_LEFTEND, 0, 0);
     }
 }
 // Returns the left-end x position, or -1 while the first measurement is pending.
@@ -346,6 +386,44 @@ static int leftEndX(void)
     LONG le = g_leftEnd;
     if (le < 0) SetEvent(g_uiaWake);
     return le;
+}
+
+// Widgets text or the clock can change width at any time, and nothing announces it. Measuring often would
+// be costly, so once a second compare a thin strip of screen pixels around the edge we are placed against,
+// and re-measure only when it changed (at most every 3 s).
+static void watchEdge(void)
+{
+    static int prevX = -1;
+    static DWORD prevHash;
+    static BOOL dirty;
+    static ULONGLONG last;
+    RECT tr;
+    if (g_watchX < 0 || !g_uiaWake || !GetWindowRect(g_tray, &tr)) return;
+    int half = MulDiv(8, GetDpiForWindow(g_tray), 96), w = 2 * half, h = tr.bottom - tr.top;
+    HDC screen = GetDC(NULL), mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, w, -h, 1, 32, BI_RGB } };
+    DWORD *px = NULL, hash = 2166136261u;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    BOOL ok = FALSE;
+    if (bmp) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        ok = BitBlt(mem, 0, 0, w, h, screen, g_watchX - half, tr.top, SRCCOPY);
+        GdiFlush();
+        for (int i = 0; ok && i < w * h; i++) hash = (hash ^ (px[i] & 0xffffff)) * 16777619u;
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    if (!ok) return;
+    if (prevX == g_watchX && hash != prevHash) dirty = TRUE;
+    prevX = g_watchX;
+    prevHash = hash;
+    if (dirty && GetTickCount64() - last >= 3000) {
+        dirty = FALSE;
+        last = GetTickCount64();
+        SetEvent(g_uiaWake);
+    }
 }
 
 static void resetLeftEnd(void)
@@ -450,8 +528,16 @@ static void render(void)
     int h = tr.bottom - tr.top;
     int right = (tr.right - tr.left) - S(260);
     HWND notify = FindWindowExW(g_tray, NULL, L"TrayNotifyWnd", NULL);
-    if (notify && GetWindowRect(notify, &nr) && nr.right > nr.left) right = nr.left - tr.left;
-    int x = right - w - S(6);
+    int pad = S(6);
+    g_watchX = -1;
+    if (notify && GetWindowRect(notify, &nr) && nr.right > nr.left) {
+        right = nr.left - tr.left;
+    } else if (g_clockX > 0) { // another monitor's taskbar: no tray icons, so keep clear of the clock
+        right = g_clockX;
+        pad = S(18);
+        g_watchX = tr.left + g_clockX;
+    }
+    int x = right - w - pad;
 
     // Centered taskbar (Windows 11 default): the app icons end where the Start button's mirror image is.
     // Use the empty left end if asked to, or if the right spot would cover the icons.
@@ -462,16 +548,17 @@ static void render(void)
         int iconsRight = (tr.right - tr.left) - (sr.left - tr.left);
         useLeft = g_left || x < iconsRight + S(8);
     }
+    int le = (useLeft || !notify) ? leftEndX() : 0;
+    if (le < 0) { // wait for the first measurement instead of flashing in the wrong place
+        SelectObject(mem, oldFont);
+        DeleteDC(mem);
+        ReleaseDC(NULL, screen);
+        return;
+    }
     if (useLeft) {
-        int le = leftEndX();
-        if (le < 0) { // wait for the first measurement instead of flashing in the wrong place
-            SelectObject(mem, oldFont);
-            DeleteDC(mem);
-            ReleaseDC(NULL, screen);
-            return;
-        }
         x = le + S(12);
-    } else {
+        g_watchX = le > 0 ? tr.left + le : -1;
+    } else if (notify) {
         g_wantLeftEnd = 0;
     }
 
@@ -727,10 +814,51 @@ static void hideTip(void)
     g_hoverArmed = FALSE; // re-arm hover tracking on the next mouse move
 }
 
-static void tick(void)
+// ---------- multiple monitors ----------
+static void monitorOf(HWND w, wchar_t *dev)
 {
-    sampleAll();
-    HWND t = FindWindowW(L"Shell_TrayWnd", NULL);
+    MONITORINFOEXW mi = { 0 };
+    mi.cbSize = sizeof mi;
+    dev[0] = 0;
+    if (GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY), (MONITORINFO *)&mi)) lstrcpyW(dev, mi.szDevice);
+}
+
+static BOOL leftOf(HWND a, HWND b)
+{
+    RECT ra, rb;
+    GetWindowRect(a, &ra);
+    GetWindowRect(b, &rb);
+    return ra.left < rb.left || (ra.left == rb.left && ra.top < rb.top);
+}
+
+// Every taskbar (one per monitor when "show on all displays" is on), sorted left to right.
+static int listTrays(HWND *t)
+{
+    int n = 0;
+    HWND w = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (w) t[n++] = w;
+    for (w = NULL; n < MAX_TRAYS && (w = FindWindowExW(NULL, w, L"Shell_SecondaryTrayWnd", NULL)) != NULL;) t[n++] = w;
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0 && leftOf(t[j], t[j - 1]); j--) { w = t[j]; t[j] = t[j - 1]; t[j - 1] = w; }
+    return n;
+}
+
+// The chosen monitor's taskbar, or the primary one.
+static HWND findTray(void)
+{
+    HWND t[MAX_TRAYS];
+    int n = listTrays(t);
+    wchar_t dev[CCHDEVICENAME];
+    for (int i = 0; i < n && g_mon[0]; i++) {
+        monitorOf(t[i], dev);
+        if (!lstrcmpW(dev, g_mon)) return t[i];
+    }
+    return FindWindowW(L"Shell_TrayWnd", NULL);
+}
+
+static void place(void)
+{
+    HWND t = findTray();
     if (!t) return; // Explorer is restarting
 
     // (Re)attach to the taskbar - it is recreated whenever Explorer restarts.
@@ -747,10 +875,38 @@ static void tick(void)
     updateTip();
 }
 
+static void tick(void)
+{
+    sampleAll();
+    // The clock (and the weather on the Widgets button) changes once a minute: re-measure just after.
+    static int lastMin = -1;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    if (st.wSecond >= 2 && st.wMinute != lastMin) {
+        lastMin = st.wMinute;
+        if (g_wantLeftEnd && g_uiaWake) SetEvent(g_uiaWake);
+    }
+    place();
+    if (g_wantLeftEnd) watchEdge();
+}
+
 // ---------- start with Windows (HKCU Run key) ----------
+static void runValue(wchar_t *val) // "<path of this exe>"
+{
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(NULL, path, MAX_PATH);
+    wsprintfW(val, L"\"%s\"", path);
+}
+
+// On only if the entry starts this very exe. One left by an older copy elsewhere shows as off,
+// so clicking it points the entry here instead of removing it.
 static BOOL isAuto(void)
 {
-    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+    wchar_t cur[MAX_PATH + 2], val[MAX_PATH + 2];
+    DWORD sz = sizeof val;
+    runValue(cur);
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, APP_NAME, RRF_RT_REG_SZ, NULL, val, &sz) == ERROR_SUCCESS &&
+           lstrcmpiW(val, cur) == 0;
 }
 
 static void setAuto(BOOL on)
@@ -758,9 +914,8 @@ static void setAuto(BOOL on)
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) return;
     if (on) {
-        wchar_t path[MAX_PATH], val[MAX_PATH + 2];
-        GetModuleFileNameW(NULL, path, MAX_PATH);
-        wsprintfW(val, L"\"%s\"", path);
+        wchar_t val[MAX_PATH + 2];
+        runValue(val);
         RegSetValueExW(k, APP_NAME, 0, REG_SZ, (const BYTE *)val, (DWORD)((lstrlenW(val) + 1) * sizeof(wchar_t)));
     } else {
         RegDeleteValueW(k, APP_NAME);
@@ -781,6 +936,17 @@ static void showMenu(void)
     }
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_left ? MF_CHECKED : 0), ID_LEFT, STR[T_LEFT]);
+    HWND trays[MAX_TRAYS];
+    int nt = listTrays(trays);
+    if (nt > 1) {
+        HMENU sub = CreatePopupMenu();
+        for (int i = 0; i < nt; i++) {
+            wchar_t num[32];
+            wsprintfW(num, L"%s %d", STR[T_MON], i + 1);
+            AppendMenuW(sub, MF_STRING | (trays[i] == g_tray ? MF_CHECKED : 0), ID_MON0 + i, num);
+        }
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, STR[T_MON]);
+    }
     AppendMenuW(m, MF_STRING | (isAuto() ? MF_CHECKED : 0), ID_AUTO, STR[T_AUTO]);
     AppendMenuW(m, MF_STRING, ID_EXIT, STR[T_EXIT]);
     SetForegroundWindow(g_main);
@@ -795,6 +961,10 @@ static void showMenu(void)
         setLeft(!g_left);
         resetLeftEnd();
         if (g_child && IsWindow(g_child)) render();
+    } else if (cmd >= ID_MON0 && cmd < ID_MON0 + nt) {
+        monitorOf(trays[cmd - ID_MON0], g_mon);
+        RegSetKeyValueW(HKEY_CURRENT_USER, CFG_KEY, L"Monitor", REG_SZ, g_mon, (lstrlenW(g_mon) + 1) * sizeof(wchar_t));
+        place();
     } else if (cmd == ID_AUTO) {
         setAuto(!isAuto());
     } else if (cmd == ID_EXIT) {
@@ -858,7 +1028,8 @@ static LRESULT CALLBACK mainProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 {
-    (void)prev; (void)cmd; (void)show;
+    (void)prev; (void)show;
+    if (!strncmp(cmd, "/measure ", 9)) return measureMain(cmd + 9);
     CreateMutexW(NULL, TRUE, L"TaskbarMeter_SingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     g_inst = inst;

@@ -44,6 +44,7 @@ static const DWORD ITEM_BITS[] = { S_CPU, S_RAM, S_GPU, S_DISK, S_NET }; // menu
 #define ID_AUTO 1
 #define ID_EXIT 2
 #define ID_LEFT 3
+#define ID_HEAD 4
 #define ID_ITEM0 10
 #define ID_MON0 20
 #define MAX_TRAYS 8
@@ -925,11 +926,35 @@ static void setAuto(BOOL on)
 }
 
 // ---------- menu ----------
+// The app icon as a 32-bit bitmap, for the header item (a plain bitmap keeps the Windows 11 menu look).
+static HBITMAP menuIcon(void)
+{
+    int sz = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(g_tray));
+    HICON ic = LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, sz, sz, 0);
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, sz, -sz, 1, 32, BI_RGB } };
+    void *bits;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, bm);
+    DrawIconEx(dc, 0, 0, ic, sz, sz, 0, NULL, DI_NORMAL);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    DestroyIcon(ic);
+    return bm;
+}
+
 static void showMenu(void)
 {
     POINT p;
     GetCursorPos(&p);
     HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_HEAD, L"TaskbarMeter\t" VER_STR); // opens the GitHub page
+    MENUITEMINFOW hi = { sizeof hi, MIIM_BITMAP };
+    hi.hbmpItem = menuIcon();
+    SetMenuItemInfoW(m, ID_HEAD, FALSE, &hi);
+    MENUINFO mi = { sizeof mi, MIM_STYLE, MNS_CHECKORBMP }; // icon shares the check-mark column
+    SetMenuInfo(m, &mi);
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     BOOL onlyOne = (g_show & (g_show - 1)) == 0; // never allow hiding the last meter
     for (UINT i = 0; i < N_ITEMS; i++) {
         BOOL on = (g_show & ITEM_BITS[i]) != 0;
@@ -950,12 +975,11 @@ static void showMenu(void)
     }
     AppendMenuW(m, MF_STRING | (isAuto() ? MF_CHECKED : 0), ID_AUTO, STR[T_AUTO]);
     AppendMenuW(m, MF_STRING, ID_EXIT, STR[T_EXIT]);
-    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"TaskbarMeter " VER_STR);
     SetForegroundWindow(g_main);
     int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_main, NULL);
     PostMessageW(g_main, WM_NULL, 0, 0);
     DestroyMenu(m);
+    DeleteObject(hi.hbmpItem);
 
     if (cmd >= ID_ITEM0 && cmd < ID_ITEM0 + (int)N_ITEMS) {
         applyShow(g_show ^ ITEM_BITS[cmd - ID_ITEM0]);
@@ -970,6 +994,8 @@ static void showMenu(void)
         place();
     } else if (cmd == ID_AUTO) {
         setAuto(!isAuto());
+    } else if (cmd == ID_HEAD) {
+        ShellExecuteW(NULL, L"open", L"https://github.com/gutsguy/taskbar-meter", NULL, NULL, SW_SHOWNORMAL);
     } else if (cmd == ID_EXIT) {
         DestroyWindow(g_main);
     }

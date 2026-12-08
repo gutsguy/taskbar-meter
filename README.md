@@ -27,7 +27,7 @@ Most taskbar monitors bring their own box, background and font, and they cost te
 TaskbarMeter draws plain text in the taskbar's own font, follows your light/dark theme, and stays out of the way.
 
 - **Native look.** Segoe UI, transparent background, matches the clock. Light and dark themes, any DPI.
-- **Tiny.** A single ~90 KB `.exe`. No installer, no runtime, no config files.
+- **Tiny.** A ~120 KB setup that installs one ~100 KB `.exe`. No admin rights, no runtime, no config files.
 - **Pay for what you show.** Meters you turn off are not sampled at all.
 
 ## Footprint
@@ -38,7 +38,7 @@ Measured on the same Windows 11 PC, showing CPU + RAM + network, averaged over 3
 |---|---:|---:|
 | Private memory | **1.3 MB** | 13.5 MB |
 | CPU | **0.02 %** | 0.06 % |
-| Download | **1 file, ~90 KB** | ~60 files, 1 MB zip |
+| Download | **1 setup, ~120 KB** | ~60 files, 1 MB zip |
 
 With every meter turned on it uses about 7 MB (GPU counters are the expensive part).
 
@@ -58,9 +58,9 @@ With every meter turned on it uses about 7 MB (GPU counters are the expensive pa
 
 ## Install
 
-1. Download `TaskbarMeter.exe` from [Releases](https://github.com/gutsguy/taskbar-meter/releases/latest).
-2. Run it.
-3. Right-click the numbers → **Start with Windows**, if you want it on every boot.
+1. Download `TaskbarMeter-Setup.exe` from [Releases](https://github.com/gutsguy/taskbar-meter/releases/latest).
+2. Run it. It installs for your account only (no admin rights) and starts with Windows.
+3. To update, run the newer setup. It closes the running copy and replaces it.
 
 Windows SmartScreen may warn about an unsigned app on first run: **More info → Run anyway**.
 
@@ -102,8 +102,8 @@ The whole program is one C file, [`src/meter.c`](src/meter.c), using only Win32 
 
 ## Uninstall
 
-Right-click → turn off **Start with Windows** → **Exit**, then delete the `.exe`.
-Optionally delete the `HKCU\Software\TaskbarMeter` registry key.
+Settings → Apps → Installed apps → **TaskbarMeter** → Uninstall.
+It removes the app, its Start menu shortcut, autostart and settings.
 
 ## License
 
